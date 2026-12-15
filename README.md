@@ -74,14 +74,24 @@ OPTIONS
   --retries <n>         Force the retry count for every test, overriding the
                         per-test `retries` and the default. Use --retries 0 to
                         run once when debugging a failure.
+  --passing-output      Also print the exit code, stdout and stderr of passing
+                        command tests (failing tests always show them)
   --check               Validate YAML structure only; do not run tests
   -h, --help            Show this help
 
 ENVIRONMENT
   DEBUG_MODE=true       Enable verbose debug logging
   YAMLTEST_ECHO=true    Echo every local command's output live as it runs
+  YAMLTEST_PASSING_OUTPUT=true  Same as --passing-output
+  YAMLTEST_KILL_GRACE_MS=<ms>   After an attempt times out, how long its commands
+                        get to exit on SIGTERM before SIGKILL (default 2000)
   NO_COLOR=1            Disable ANSI colour output
 ```
+
+A passing test normally prints one line. When a command test prints a value you
+want to read afterwards (a count, a retry number), run with `--passing-output`:
+each passing command test is followed by its command, exit code, stdout and
+stderr, in the same form a failure shows them.
 
 When a test fails and you want to debug it, run the same file with `--retries 0`
 so it executes exactly once instead of retrying up to the default 120 times:
@@ -125,6 +135,7 @@ const { runTests, executeTest, validateTestDefinitions } = require('yamltest');
 const result = await runTests(yamlString);
 console.log(result.passed, result.failed, result.skipped, result.total);
 // result.results → [{name, passed, error, durationMs, attempts}]
+// A passing command test also has `output`: {command, result: {exitCode, stdout, stderr}}
 
 // Run a single test (low-level)
 await executeTest(yamlString); // returns true or throws
@@ -647,13 +658,22 @@ test to tune them):
 |-------|---------|---------|--------------|
 | `retries` | Max retry attempts **after** the first | `120` | `YAMLTEST_RETRIES` |
 | `consecutive` | Successful runs required **per attempt** (all must pass in a row) | `1` | — |
-| `timeout` | Per-attempt cap, in ms (a hung attempt is abandoned and retried) | `10000` | `YAMLTEST_TIMEOUT_MS` |
+| `timeout` | Per-attempt cap, in ms (a hung attempt is stopped and retried) | `10000` | `YAMLTEST_TIMEOUT_MS` |
 | `maxtime` | Wall-clock cap on the **whole** retry loop — the circuit breaker | `max(180000, timeout + 60000)` | `YAMLTEST_MAXTIME_MS` (floor) |
 
 `maxtime` accepts either a number of milliseconds or a duration string
 (`"500ms"`, `"30s"`, `"3m"`, `"1h"`). The retry loop stops at whichever comes
 first: `retries` exhausted **or** `maxtime` elapsed. The pause between retries
 defaults to 1000ms (`YAMLTEST_RETRY_INTERVAL_MS`).
+
+When an attempt times out, every local command it started is stopped before the
+next attempt begins: each command runs in its own process group, which gets
+SIGTERM, then SIGKILL after `YAMLTEST_KILL_GRACE_MS` (2000ms by default). That
+includes the processes the command started, even in the background, so a
+timed-out attempt cannot write a file or send a request while the next attempt
+or test runs. A `consecutive` attempt that times out starts no further run. On
+SIGINT, SIGTERM or SIGHUP, the CLI passes SIGTERM on to every command still
+running.
 
 ```yaml
 - name: flaky service
@@ -867,6 +887,7 @@ Prints full request/response details, comparison results, and kubectl commands.
 ```
 src/
   core.js       # Test execution engine (HTTP, command, wait, comparison)
+  attempt.js    # Per-attempt scope: process groups to kill on timeout, last command result
   runner.js     # Multi-test orchestration (YAML parsing, validation, fail-fast, retry)
   validate.js   # JSON Schema validation (Ajv)
   index.js      # Public API

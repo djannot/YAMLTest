@@ -3,6 +3,7 @@
 const yaml = require('js-yaml');
 const { executeTest } = require('./core');
 const { validateTestDefinitions } = require('./validate');
+const { newScope, runInScope, cancelScope } = require('./attempt');
 
 /**
  * Parse a YAML string into an array of test definitions.
@@ -78,6 +79,9 @@ function defaults() {
     retryIntervalMs: intFromEnv('YAMLTEST_RETRY_INTERVAL_MS', 1000),
     timeoutMs: intFromEnv('YAMLTEST_TIMEOUT_MS', 10000),
     maxtimeFloorMs: intFromEnv('YAMLTEST_MAXTIME_MS', 180000),
+    // After an attempt times out, how long its commands get to exit on SIGTERM
+    // before the runner sends SIGKILL to their process groups.
+    killGraceMs: intFromEnv('YAMLTEST_KILL_GRACE_MS', 2000),
   };
 }
 
@@ -101,29 +105,69 @@ function parseDuration(value) {
 }
 
 /**
- * Race a promise against a timeout. The original promise is allowed to settle
- * later (its result is ignored) but we attach a no-op handler so a late
- * rejection never becomes an unhandledRejection.
+ * Race a promise against a timeout. When the timeout wins, `onTimeout` runs
+ * (and is awaited) before the race rejects: the runner uses it to kill what the
+ * attempt started. The original promise may still settle later; its result is
+ * ignored, and its rejection is handled so it never becomes an
+ * unhandledRejection.
  */
-function withTimeout(promise, ms, label) {
-  promise.then(() => {}, () => {}); // swallow late settle
-  let timer;
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+function withTimeout(promise, ms, label, onTimeout) {
+  return new Promise((resolve, reject) => {
+    // Whichever side settles first decides; once the timeout has fired, the
+    // attempt's own settle (e.g. the killed command's exit) is ignored.
+    let decided = false;
+    const timer = setTimeout(async () => {
+      if (decided) return;
+      decided = true;
+      const error = new Error(`${label} timed out after ${ms}ms`);
+      try {
+        if (onTimeout) await onTimeout();
+      } catch (_) {
+        // report the timeout, not a failure to clean up after it
+      }
+      reject(error);
+    }, ms);
     if (timer.unref) timer.unref();
+    promise.then(
+      (value) => {
+        if (decided) return;
+        decided = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        if (decided) return;
+        decided = true;
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
   });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 /**
  * One attempt = `consecutive` successful executeTest runs in a row. Any failure
  * rejects (and carries the innermost error's `observed` snapshot) so the whole
- * attempt is retried.
+ * attempt is retried. A cancelled (timed-out) attempt starts no further run.
  */
-async function runConsecutive(yamlStr, consecutive) {
+async function runConsecutive(yamlStr, consecutive, scope) {
   for (let c = 0; c < consecutive; c++) {
+    if (scope && scope.cancelled) throw new Error('attempt cancelled');
     await executeTest(yamlStr);
   }
+}
+
+/**
+ * Run one attempt in its own scope, capped at `timeoutMs`. On timeout every
+ * command the attempt spawned is killed with its process group (SIGTERM, then
+ * SIGKILL after `killGraceMs`) before the attempt rejects, so nothing it started
+ * still runs during the next attempt or test. Resolves with the scope.
+ */
+async function runAttempt(yamlStr, consecutive, timeoutMs, killGraceMs) {
+  const scope = newScope();
+  const attempt = runInScope(scope, () => runConsecutive(yamlStr, consecutive, scope));
+  await withTimeout(attempt, timeoutMs, 'attempt', () => cancelScope(scope, killGraceMs));
+  return scope;
 }
 
 /**
@@ -175,12 +219,15 @@ async function runSingleTest(def, index, overrides = {}) {
     }
     attemptsMade++;
     try {
-      await withTimeout(runConsecutive(yamlStr, consecutive), perAttemptTimeout, 'attempt');
+      const scope = await runAttempt(yamlStr, consecutive, perAttemptTimeout, cfg.killGraceMs);
       return {
         name,
         passed: true,
         error: null,
         observed: null,
+        // The last command test's result (exit code, stdout, stderr); the CLI
+        // prints it for a passing test with --passing-output.
+        output: scope.lastCommand,
         durationMs: Date.now() - start,
         attempts: attemptsMade,
         timedOut: false,
@@ -241,6 +288,8 @@ async function runSingleTest(def, index, overrides = {}) {
  * @property {string|null} error      - Error message on failure
  * @property {number}      durationMs - Wall-clock time in milliseconds
  * @property {number}      attempts   - Number of attempts made (retry support)
+ * @property {object|null} [output]   - Passing test only: the last command test's
+ *                                      {type, command, result: {exitCode, stdout, stderr}}
  */
 async function runTests(yamlString, options = {}) {
   const definitions = parseTestDefinitions(yamlString);

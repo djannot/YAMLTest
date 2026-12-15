@@ -22,6 +22,7 @@
 const fs = require('fs');
 const path = require('path');
 const { runTests } = require('./runner');
+const { signalAllLive } = require('./attempt');
 
 // ── ANSI colours (disabled when NO_COLOR is set or stdout is not a TTY) ──────
 const useColor = process.stdout.isTTY && !process.env.NO_COLOR;
@@ -55,6 +56,8 @@ function parseArgs(argv) {
       opts.version = true;
     } else if (args[i] === '--check') {
       opts.check = true;
+    } else if (args[i] === '--passing-output') {
+      opts.passingOutput = true;
     }
   }
 
@@ -87,12 +90,17 @@ function printUsage() {
       '  --retries <n>         Force the retry count for every test, overriding the',
       '                        per-test `retries` and the default. Use --retries 0 to',
       '                        run once when debugging a failure.',
+      '  --passing-output      Also print the exit code, stdout and stderr of passing',
+      '                        command tests (failing tests always show them)',
       '  --check               Validate YAML structure only; do not run tests',
       '  -v, --version         Show the version number',
       '  -h, --help            Show this help',
       '',
       c.bold('ENVIRONMENT'),
       '  DEBUG_MODE=true       Enable verbose debug logging',
+      '  YAMLTEST_PASSING_OUTPUT=true  Same as --passing-output',
+      '  YAMLTEST_KILL_GRACE_MS=<ms>   After an attempt times out, how long its commands',
+      '                        get to exit on SIGTERM before SIGKILL (default 2000)',
       '  NO_COLOR=1            Disable ANSI colour output',
       '',
     ].join('\n')
@@ -173,7 +181,7 @@ function formatObserved(observed) {
   return lines;
 }
 
-function printResults(result) {
+function printResults(result, { passingOutput = false } = {}) {
   const { total, passed, failed, skipped, results } = result;
 
   process.stdout.write('\n');
@@ -189,6 +197,13 @@ function printResults(result) {
           (r.attempts > 1 ? c.dim(` [${r.attempts} attempts]`) : '') +
           '\n'
       );
+      // Opt-in: a value a passing test prints (a count, a retry number) is
+      // otherwise lost, since only a failing test's output reaches the log.
+      if (passingOutput && r.output) {
+        for (const line of formatObserved(r.output)) {
+          process.stdout.write(`      ${c.dim(line)}\n`);
+        }
+      }
     } else {
       const attemptInfo = r.attempts > 1 ? c.dim(` [${r.attempts} attempts]`) : '';
       process.stdout.write(
@@ -220,6 +235,20 @@ function printResults(result) {
 
   process.stdout.write(`  ${summaryParts.join(c.dim(' | '))}\n\n`);
 }
+
+// ── Interruption ──────────────────────────────────────────────────────────────
+// Each command runs in its own process group, which no longer receives the
+// terminal's SIGINT: pass an interruption on to every command still running.
+function onSignal(signal, code) {
+  process.on(signal, () => {
+    signalAllLive('SIGTERM');
+    process.exit(code);
+  });
+}
+onSignal('SIGINT', 130);
+onSignal('SIGTERM', 143);
+onSignal('SIGHUP', 129);
+process.on('exit', () => signalAllLive('SIGTERM'));
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 async function main() {
@@ -283,7 +312,9 @@ async function main() {
     process.exit(1);
   }
 
-  printResults(result);
+  printResults(result, {
+    passingOutput: opts.passingOutput || process.env.YAMLTEST_PASSING_OUTPUT === 'true',
+  });
 
   process.exit(result.failed > 0 ? 1 : 0);
 }
