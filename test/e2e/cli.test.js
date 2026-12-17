@@ -184,6 +184,77 @@ describe('CLI e2e – passing tests', () => {
   });
 });
 
+// ── Output of passing tests (opt-in) ──────────────────────────────────────────
+
+describe('CLI e2e – --passing-output', () => {
+  const yaml = JSON.stringify({
+    name: 'count-check',
+    command: { command: 'echo forwarded=5; echo retried=2 >&2' },
+    source: { type: 'local' },
+    expect: { exitCode: 0 },
+  });
+
+  it('does not print a passing test\'s output by default', () => {
+    const r = runCli(yaml);
+    expect(r.status).toBe(0);
+    expect(r.stdout).not.toContain('forwarded=5');
+  });
+
+  it('prints the exit code, stdout and stderr of a passing command test with --passing-output', () => {
+    const r = runCli(yaml, ['-f', '-', '--passing-output']);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('$ echo forwarded=5');
+    expect(r.stdout).toContain('exit 0');
+    expect(r.stdout).toContain('stdout forwarded=5');
+    expect(r.stdout).toContain('stderr retried=2');
+  });
+
+  it('YAMLTEST_PASSING_OUTPUT=true does the same', () => {
+    const r = runCli(yaml, ['-f', '-'], { YAMLTEST_PASSING_OUTPUT: 'true' });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('stdout forwarded=5');
+  });
+});
+
+// ── Interruption ──────────────────────────────────────────────────────────────
+
+describe('CLI e2e – interruption', () => {
+  const posixOnly = process.platform === 'win32' ? it.skip : it;
+
+  posixOnly('SIGTERM to the CLI stops the running command, which is in its own process group', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yamltest-cli-sig-'));
+    const late = path.join(dir, 'late');
+    const started = path.join(dir, 'started');
+    const yaml = JSON.stringify({
+      name: 'slow',
+      command: { command: `touch "${started}"; sleep 2; echo late > "${late}"` },
+      source: { type: 'local' },
+      expect: { exitCode: 0 },
+      retries: 0,
+      timeout: 10000,
+    });
+    try {
+      const child = spawn(NODE, [CLI, '-f', '-'], { stdio: ['pipe', 'ignore', 'ignore'] });
+      child.stdin.end(yaml);
+      const deadline = Date.now() + 5000;
+      while (!fs.existsSync(started) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(fs.existsSync(started)).toBe(true);
+      const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
+      child.kill('SIGTERM');
+      expect(await exited).toBe(143);
+      // A shell can still write while it is being signalled (bash may run its
+      // next builtin first); what matters is that nothing is written afterwards.
+      fs.rmSync(late, { force: true });
+      await new Promise((r) => setTimeout(r, 2500));
+      expect(fs.existsSync(late)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 // ── Failing tests ─────────────────────────────────────────────────────────────
 
 describe('CLI e2e – failing tests', () => {

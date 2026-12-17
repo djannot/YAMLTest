@@ -9,6 +9,7 @@ const { JSONPath } = require('jsonpath-plus');
 const diff = require('deep-diff').diff;
 const yaml = require('js-yaml');
 const net = require('net');
+const { groupSpawnOptions, trackChild, recordCommand } = require('./attempt');
 
 /**
  * Debug logging helper - only logs when DEBUG_MODE env var is set to 'true'
@@ -892,7 +893,8 @@ async function readResponseBody(stream, keepBody) {
  */
 function execWithStdin(cmd, input) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, { shell: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    // Own process group, registered with the attempt: a timed-out attempt kills it.
+    const child = trackChild(spawn(cmd, { shell: true, stdio: ['pipe', 'pipe', 'pipe'], ...groupSpawnOptions() }));
     const stdout = [];
     const stderr = [];
     let inputError = null;
@@ -2472,6 +2474,9 @@ async function executeCommandTest(test) {
       applySetVars(test.setVars, result, 'command');
     }
 
+    // Kept on the attempt so the CLI can print a passing test's output on request.
+    recordCommand(commandConfig.command, result);
+
     debugLog(`✓ Command test passed: ${testName}`);
     return true;
 
@@ -2532,11 +2537,15 @@ async function executeLocalCommand(commandConfig) {
   const echo = process.env.YAMLTEST_ECHO === 'true' || commandConfig.echo === true;
 
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, {
+    // Own process group (detached), registered with the attempt: when the
+    // attempt times out, the runner kills the shell and everything it started,
+    // so a late write cannot land during the next attempt or test.
+    const child = trackChild(spawn(cmd, args, {
       env,
       cwd,
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
+      stdio: ['pipe', 'pipe', 'pipe'],
+      ...groupSpawnOptions(),
+    }));
 
     let stdout = '';
     let stderr = '';
