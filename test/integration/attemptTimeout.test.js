@@ -19,6 +19,8 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { spawn } from 'child_process';
+import { fileURLToPath } from 'url';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { runSingleTest } from '../../src/runner.js';
 
@@ -188,5 +190,45 @@ describe('passing test output', () => {
     );
     expect(result.passed).toBe(true);
     expect(result.output.result.stdout).toBe('');
+  });
+});
+
+/**
+ * Ctrl-C in a program that uses yamltest as a library: the terminal sends
+ * SIGINT to the foreground process group. Each case starts such a program in a
+ * group of its own and sends SIGINT to that group.
+ */
+describe('library callers interrupted with Ctrl-C', () => {
+  const indexPath = fileURLToPath(new URL('../../src/index.js', import.meta.url));
+
+  async function interruptLibraryCall(body, late) {
+    const program = `const y = require(${JSON.stringify(indexPath)});\n${body}`;
+    const child = spawn(process.execPath, ['-e', program], { detached: true, stdio: 'ignore' });
+    const exited = new Promise((r) => child.once('exit', r));
+    await sleep(400);
+    process.kill(-child.pid, 'SIGINT');
+    await exited;
+    // Discard what a shell may write at the moment it is signalled (see the header).
+    await sleep(100);
+    await expectNoWriteAfterReturn(late);
+  }
+
+  const yamlFor = (late) =>
+    JSON.stringify(
+      `name: lib\ncommand:\n  command: "sleep 1; echo late > ${late}"\nsource:\n  type: local\nexpect:\n  exitCode: 0\n`
+    );
+
+  posixOnly('executeTest: the command stays in the caller\'s group and gets the SIGINT', async () => {
+    const late = path.join(dir, 'late');
+    await interruptLibraryCall(`y.executeTest(${yamlFor(late)});`, late);
+  });
+
+  posixOnly('runTests: stopRunningCommands() in a SIGINT handler stops the command', async () => {
+    const late = path.join(dir, 'late');
+    await interruptLibraryCall(
+      `process.on('SIGINT', () => { y.stopRunningCommands(); process.exit(130); });\n` +
+        `y.runTests(${yamlFor(late)});`,
+      late
+    );
   });
 });

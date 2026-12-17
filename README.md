@@ -129,7 +129,7 @@ Validation checks include:
 ## Programmatic API
 
 ```js
-const { runTests, executeTest, validateTestDefinitions } = require('yamltest');
+const { runTests, executeTest, validateTestDefinitions, stopRunningCommands } = require('yamltest');
 
 // Run one or more tests from a YAML string (array or single object)
 const result = await runTests(yamlString);
@@ -139,6 +139,10 @@ console.log(result.passed, result.failed, result.skipped, result.total);
 
 // Run a single test (low-level)
 await executeTest(yamlString); // returns true or throws
+
+// runTests runs each local command in its own process group (see "Run control"),
+// which the terminal's Ctrl-C no longer reaches. Stop them when you are interrupted:
+process.on('SIGINT', () => { stopRunningCommands(); process.exit(130); });
 
 // Validate test definitions without executing them
 const yaml = require('js-yaml');
@@ -673,7 +677,9 @@ includes the processes the command started, even in the background, so a
 timed-out attempt cannot write a file or send a request while the next attempt
 or test runs. A `consecutive` attempt that times out starts no further run. On
 SIGINT, SIGTERM or SIGHUP, the CLI passes SIGTERM on to every command still
-running.
+running. A program that calls `runTests` does that with `stopRunningCommands()`.
+A plain `executeTest` call runs no attempt, so its command stays in the caller's
+process group and gets Ctrl-C as before.
 
 ```yaml
 - name: flaky service

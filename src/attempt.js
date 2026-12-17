@@ -11,6 +11,12 @@
  * of the attempt that started it, and on timeout the runner signals the whole
  * group: SIGTERM, then SIGKILL after a grace period.
  *
+ * Only commands started inside a runner attempt are detached. A detached group
+ * no longer receives the terminal's SIGINT, so whoever runs the attempts has to
+ * stop them on interruption: the CLI does, and a program that calls runTests
+ * can with stopRunningCommands(). A plain executeTest() call has no attempt to
+ * time out, so its command stays in the caller's group and Ctrl-C reaches it.
+ *
  * The scope also records the result of the last command test, so the CLI can
  * print the output of a passing test when asked to.
  */
@@ -37,9 +43,12 @@ function runInScope(scope, fn) {
   return store.run(scope, fn);
 }
 
-/** Spawn options that put the child in its own process group (POSIX only). */
+/**
+ * Spawn options for a command: its own process group (POSIX only) when it runs
+ * inside an attempt, so the runner can kill it on timeout; otherwise none.
+ */
 function groupSpawnOptions() {
-  return isWin ? {} : { detached: true };
+  return !isWin && currentScope() ? { detached: true } : {};
 }
 
 function signalGroup(child, signal) {
@@ -67,17 +76,19 @@ function groupAlive(child) {
 
 /**
  * Register a child spawned with groupSpawnOptions() with the current attempt.
- * A child started after its attempt was cancelled is killed at once.
+ * A child started after its attempt was cancelled is killed at once. Outside an
+ * attempt the child shares the caller's group and is not tracked.
  */
 function trackChild(child) {
   if (!child || !child.pid) return child;
   const scope = currentScope();
+  if (!scope) return child;
   live.add(child);
-  if (scope) scope.children.add(child);
+  scope.children.add(child);
   child.once('exit', () => {
     live.delete(child);
   });
-  if (scope && scope.cancelled) killGroup(child, 0);
+  if (scope.cancelled) killGroup(child, 0);
   return child;
 }
 
